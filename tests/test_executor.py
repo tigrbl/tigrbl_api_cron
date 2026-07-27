@@ -5,23 +5,37 @@ import datetime as dt
 import httpx
 import pytest
 
-from tigrbl_api_cron import (
+from tigrbl import TigrblApp, TigrblRouter
+from tigrbl_cron import (
+    ScheduledTask,
     build_app,
+    build_router,
     clear_registry,
-    execute_due_jobs,
-    register_cron_job,
+    execute_due_tasks,
+    register_task,
 )
 
 
 @pytest.fixture
-async def cron_app():
-    app = build_app(async_mode=True)
-    await app.initialize()
+async def cron_stack():
+    cron_router = build_router()
+    cron_app = build_app(cron_router=cron_router)
+    await cron_app.initialize()
+    transport = httpx.ASGITransport(app=cron_app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        for resource in ("taskrun", "scheduledtask"):
+            response = await client.request("DELETE", f"/cron/{resource}", json={})
+            response.raise_for_status()
     clear_registry()
     try:
-        yield app
+        yield cron_app, cron_router
     finally:
         clear_registry()
+
+
+@pytest.fixture
+async def cron_app(cron_stack):
+    return cron_stack[0]
 
 
 @pytest.fixture
@@ -31,194 +45,206 @@ async def cron_client(cron_app):
         yield client
 
 
+async def create_task(cron_client, **payload):
+    response = await cron_client.post("/cron/scheduledtask", json=payload)
+    response.raise_for_status()
+    return response.json()
+
+
+def aware(value: str) -> dt.datetime:
+    parsed = dt.datetime.fromisoformat(value)
+    return (
+        parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=dt.timezone.utc)
+    )
+
+
+def test_router_is_primary_surface_and_app_mounts_it():
+    cron_router = build_router()
+    cron_app = build_app(cron_router=cron_router)
+
+    assert isinstance(cron_router, TigrblRouter)
+    assert isinstance(cron_app, TigrblApp)
+    assert cron_app.engine is cron_router.engine
+    assert cron_router.tables["ScheduledTask"] is ScheduledTask
+    assert {"ScheduledTask", "TaskRun"}.issubset(cron_router.tables)
+
+
 @pytest.mark.asyncio
-async def test_execute_due_job_records_success(cron_app, cron_client):
+async def test_delayed_task_runs_once(cron_app, cron_client):
     now = dt.datetime(2024, 1, 1, 12, 0, 30, tzinfo=dt.timezone.utc)
 
-    @register_cron_job("demo.pkg")
-    async def _handler(
-        *, job, session, scheduled_for, now
-    ):  # pragma: no cover - exercised indirectly
-        return {"scheduled": scheduled_for.isoformat(), "invoked": now.isoformat()}
+    @register_task("email.send")
+    async def send_email(*, task, session, scheduled_for, now):
+        return {"recipient": task.payload["recipient"], "sent_at": now.isoformat()}
 
-    create_payload = {
-        "pkg_uid": "demo.pkg",
-        "cron_expression": "* * * * *",
-        "valid_from": (now - dt.timedelta(minutes=5)).isoformat(),
-        "valid_to": (now + dt.timedelta(minutes=5)).isoformat(),
-    }
-    created = await cron_client.post("/cron/cronjob", json=create_payload)
-    created.raise_for_status()
-    job_id = created.json()["id"]
+    created = await create_task(
+        cron_client,
+        task_name="email.send",
+        run_at=(now - dt.timedelta(seconds=5)).isoformat(),
+        valid_from=(now - dt.timedelta(minutes=1)).isoformat(),
+        payload={"recipient": "dev@example.com"},
+    )
 
-    results = await execute_due_jobs(cron_app, now=now)
-    assert len(results) == 1
-    record = results[0]
-    assert record.status == "success"
-    assert isinstance(record.result_payload, dict)
-    assert record.result_payload["scheduled"] == record.scheduled_for.isoformat()
+    records = await execute_due_tasks(cron_app, now=now)
+    assert len(records) == 1
+    assert records[0].status == "success"
+    assert records[0].result_payload["recipient"] == "dev@example.com"
+    assert await execute_due_tasks(cron_app, now=now + dt.timedelta(minutes=1)) == []
 
-    stored = await cron_client.get(f"/cron/cronjob/{job_id}")
+    stored = await cron_client.get(f"/cron/scheduledtask/{created['id']}")
     stored.raise_for_status()
-    data = stored.json()
-    assert data["last_status"] == "success"
-    last_run = dt.datetime.fromisoformat(data["last_run_at"])
-    if last_run.tzinfo is None:
-        last_run = last_run.replace(tzinfo=dt.timezone.utc)
-    assert last_run == record.scheduled_for
-    assert data["last_error"] is None
-
-    listed = await cron_client.get("/cron/cronjobresult")
-    listed.raise_for_status()
-    results_payload = listed.json()
-    assert len(results_payload) == 1
-    assert results_payload[0]["status"] == "success"
+    assert stored.json()["run_count"] == 1
 
 
 @pytest.mark.asyncio
-async def test_execute_due_job_handles_missing_handler(cron_app, cron_client):
+async def test_delayed_task_waits_until_run_at(cron_app, cron_client):
     now = dt.datetime(2024, 1, 1, 12, 10, 0, tzinfo=dt.timezone.utc)
-    create_payload = {
-        "pkg_uid": "missing.handler",
-        "cron_expression": "*/2 * * * *",
-        "valid_from": (now - dt.timedelta(minutes=5)).isoformat(),
-        "valid_to": (now + dt.timedelta(minutes=5)).isoformat(),
+
+    @register_task("report.build")
+    async def build_report(**kwargs):
+        return {"built": True}
+
+    await create_task(
+        cron_client,
+        task_name="report.build",
+        run_at=(now + dt.timedelta(minutes=5)).isoformat(),
+        valid_from=now.isoformat(),
+    )
+
+    assert await execute_due_tasks(cron_app, now=now) == []
+    assert (
+        len(await execute_due_tasks(cron_app, now=now + dt.timedelta(minutes=5))) == 1
+    )
+
+
+@pytest.mark.asyncio
+async def test_multiple_tasks_can_share_one_arbitrary_handler(cron_app, cron_client):
+    now = dt.datetime(2024, 1, 1, 12, 20, 0, tzinfo=dt.timezone.utc)
+
+    @register_task("webhook.deliver")
+    async def deliver(*, task, **kwargs):
+        return {"event": task.payload["event"]}
+
+    for event in ("invoice.created", "invoice.paid", "invoice.refunded"):
+        await create_task(
+            cron_client,
+            task_name="webhook.deliver",
+            run_at=now.isoformat(),
+            valid_from=(now - dt.timedelta(minutes=1)).isoformat(),
+            payload={"event": event},
+        )
+
+    records = await execute_due_tasks(cron_app, now=now)
+    assert len(records) == 3
+    assert {record.result_payload["event"] for record in records} == {
+        "invoice.created",
+        "invoice.paid",
+        "invoice.refunded",
     }
-    created = await cron_client.post("/cron/cronjob", json=create_payload)
-    created.raise_for_status()
-    job_id = created.json()["id"]
 
-    results = await execute_due_jobs(cron_app, now=now)
-    assert len(results) == 1
-    record = results[0]
-    assert record.status == "skipped"
-    assert "No handler" in (record.error_message or "")
 
-    stored = await cron_client.get(f"/cron/cronjob/{job_id}")
+@pytest.mark.asyncio
+async def test_recurring_task_is_unlimited_without_expiry(cron_app, cron_client):
+    now = dt.datetime(2024, 1, 1, 13, 0, 30, tzinfo=dt.timezone.utc)
+
+    @register_task("metrics.rollup")
+    async def rollup(*, scheduled_for, **kwargs):
+        return {"window": scheduled_for.isoformat()}
+
+    created = await create_task(
+        cron_client,
+        task_name="metrics.rollup",
+        cron_expression="* * * * *",
+        valid_from=(now - dt.timedelta(minutes=2)).isoformat(),
+    )
+
+    first = await execute_due_tasks(cron_app, now=now)
+    second = await execute_due_tasks(cron_app, now=now + dt.timedelta(minutes=1))
+
+    assert [record.status for record in [*first, *second]] == ["success", "success"]
+    assert second[0].scheduled_for > first[0].scheduled_for
+
+    stored = await cron_client.get(f"/cron/scheduledtask/{created['id']}")
     stored.raise_for_status()
-    payload = stored.json()
-    assert payload["last_status"] == "skipped"
-    assert "missing.handler" in (payload["last_error"] or "")
+    assert stored.json()["run_count"] == 2
+    assert stored.json()["valid_to"] is None
 
-    listed = await cron_client.get("/cron/cronjobresult")
-    listed.raise_for_status()
-    assert listed.json()[0]["status"] == "skipped"
+
+@pytest.mark.asyncio
+async def test_expired_task_is_not_executed(cron_app, cron_client):
+    now = dt.datetime(2024, 1, 1, 14, 0, 0, tzinfo=dt.timezone.utc)
+
+    @register_task("expired.task")
+    async def expired(**kwargs):
+        return {"unexpected": True}
+
+    created = await create_task(
+        cron_client,
+        task_name="expired.task",
+        run_at=(now - dt.timedelta(minutes=2)).isoformat(),
+        valid_from=(now - dt.timedelta(minutes=10)).isoformat(),
+        valid_to=(now - dt.timedelta(minutes=1)).isoformat(),
+    )
+
+    assert await execute_due_tasks(cron_app, now=now) == []
+    stored = await cron_client.get(f"/cron/scheduledtask/{created['id']}")
+    stored.raise_for_status()
+    assert stored.json()["run_count"] == 0
+    assert stored.json()["last_run_at"] is None
 
 
 @pytest.mark.asyncio
 async def test_invalid_cron_expression_records_failure(cron_app, cron_client):
-    now = dt.datetime(2024, 1, 1, 12, 20, 0, tzinfo=dt.timezone.utc)
-    create_payload = {
-        "pkg_uid": "invalid.expr",
-        "cron_expression": "not-a-cron",
-        "valid_from": (now - dt.timedelta(minutes=5)).isoformat(),
-        "valid_to": (now + dt.timedelta(minutes=5)).isoformat(),
-    }
-    created = await cron_client.post("/cron/cronjob", json=create_payload)
-    created.raise_for_status()
-    job_id = created.json()["id"]
+    now = dt.datetime(2024, 1, 1, 15, 0, 0, tzinfo=dt.timezone.utc)
+    created = await create_task(
+        cron_client,
+        task_name="invalid.schedule",
+        cron_expression="not-a-cron",
+        valid_from=(now - dt.timedelta(minutes=1)).isoformat(),
+    )
 
-    results = await execute_due_jobs(cron_app, now=now)
-    assert len(results) == 1
-    record = results[0]
-    assert record.status == "failed"
-    assert "Invalid cron expression" in (record.error_message or "")
+    records = await execute_due_tasks(cron_app, now=now)
+    assert len(records) == 1
+    assert records[0].status == "failed"
+    assert "Invalid cron expression" in (records[0].error_message or "")
 
-    stored = await cron_client.get(f"/cron/cronjob/{job_id}")
+    stored = await cron_client.get(f"/cron/scheduledtask/{created['id']}")
     stored.raise_for_status()
-    payload = stored.json()
-    assert payload["last_status"] == "failed"
-    assert "Invalid cron expression" in (payload["last_error"] or "")
+    assert aware(stored.json()["last_run_at"]) == now
+    assert stored.json()["run_count"] == 1
 
-    listed = await cron_client.get("/cron/cronjobresult")
-    listed.raise_for_status()
-    assert listed.json()[0]["status"] == "failed"
+
+@pytest.mark.asyncio
+async def test_missing_handler_records_skipped_run(cron_app, cron_client):
+    now = dt.datetime(2024, 1, 1, 16, 0, 0, tzinfo=dt.timezone.utc)
+    await create_task(
+        cron_client,
+        task_name="missing.handler",
+        run_at=now.isoformat(),
+        valid_from=(now - dt.timedelta(minutes=1)).isoformat(),
+    )
+
+    records = await execute_due_tasks(cron_app, now=now)
+    assert len(records) == 1
+    assert records[0].status == "skipped"
+    assert "missing.handler" in (records[0].error_message or "")
 
 
 @pytest.mark.asyncio
 async def test_execute_respects_limit(cron_app, cron_client):
-    now = dt.datetime(2024, 1, 1, 12, 30, 0, tzinfo=dt.timezone.utc)
+    now = dt.datetime(2024, 1, 1, 17, 0, 0, tzinfo=dt.timezone.utc)
 
-    @register_cron_job("limited.pkg")
-    async def _handler(
-        *, job, session, scheduled_for, now
-    ):  # pragma: no cover - executed via executor
-        return {"job": job.pkg_uid, "run": scheduled_for.isoformat()}
+    @register_task("limited.task")
+    async def limited(**kwargs):
+        return {"ok": True}
 
-    job_ids: list[str] = []
-    for idx in range(3):
-        pkg_uid = "limited.pkg" if idx == 0 else f"limited.pkg.{idx}"
-        payload = {
-            "pkg_uid": pkg_uid,
-            "cron_expression": "* * * * *",
-            "valid_from": (now - dt.timedelta(minutes=5)).isoformat(),
-            "valid_to": (now + dt.timedelta(minutes=5)).isoformat(),
-        }
-        created = await cron_client.post("/cron/cronjob", json=payload)
-        created.raise_for_status()
-        job_ids.append(created.json()["id"])
+    for index in range(3):
+        await create_task(
+            cron_client,
+            task_name="limited.task",
+            run_at=now.isoformat(),
+            valid_from=(now - dt.timedelta(minutes=1)).isoformat(),
+            payload={"index": index},
+        )
 
-    results = await execute_due_jobs(cron_app, now=now, limit=1)
-    assert len(results) == 1
-
-    statuses = []
-    for job_id in job_ids:
-        stored = await cron_client.get(f"/cron/cronjob/{job_id}")
-        stored.raise_for_status()
-        statuses.append(stored.json()["last_status"])
-
-    assert statuses.count("success") == 1
-
-
-@pytest.mark.asyncio
-async def test_execute_includes_open_ended_jobs(cron_app, cron_client):
-    now = dt.datetime(2024, 1, 1, 13, 0, 0, tzinfo=dt.timezone.utc)
-
-    @register_cron_job("open.ended")
-    async def _handler(
-        *, job, session, scheduled_for, now
-    ):  # pragma: no cover - executed indirectly
-        return {
-            "job": job.pkg_uid,
-            "scheduled_for": scheduled_for.isoformat(),
-            "now": now.isoformat(),
-        }
-
-    create_payload = {
-        "pkg_uid": "open.ended",
-        "cron_expression": "* * * * *",
-        "valid_from": (now - dt.timedelta(minutes=5)).isoformat(),
-    }
-    created = await cron_client.post("/cron/cronjob", json=create_payload)
-    created.raise_for_status()
-
-    results = await execute_due_jobs(cron_app, now=now)
-    assert [record.status for record in results] == ["success"]
-    assert results[0].result_payload["job"] == "open.ended"
-
-
-@pytest.mark.asyncio
-async def test_execute_skips_expired_jobs(cron_app, cron_client):
-    now = dt.datetime(2024, 1, 1, 14, 0, 0, tzinfo=dt.timezone.utc)
-
-    @register_cron_job("expired.job")
-    async def _handler(
-        *, job, session, scheduled_for, now
-    ):  # pragma: no cover - executed indirectly
-        return True
-
-    create_payload = {
-        "pkg_uid": "expired.job",
-        "cron_expression": "* * * * *",
-        "valid_from": (now - dt.timedelta(minutes=10)).isoformat(),
-        "valid_to": (now - dt.timedelta(minutes=1)).isoformat(),
-    }
-    created = await cron_client.post("/cron/cronjob", json=create_payload)
-    created.raise_for_status()
-
-    results = await execute_due_jobs(cron_app, now=now)
-    assert results == []
-
-    stored = await cron_client.get(f"/cron/cronjob/{created.json()['id']}")
-    stored.raise_for_status()
-    assert stored.json()["last_run_at"] is None
+    assert len(await execute_due_tasks(cron_app, now=now, limit=1)) == 1

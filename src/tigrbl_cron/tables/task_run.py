@@ -1,26 +1,26 @@
-"""Result records for cron job executions."""
+"""Task execution result table definition."""
 
 from __future__ import annotations
 
 import datetime as dt
 
+from tigrbl import TableBase
+from tigrbl._spec import ColumnSpec, F, ForeignKeySpec, IO, S
+from tigrbl.factories.column import acol
 from tigrbl.orm.mixins import GUIDPk, Timestamped
-from tigrbl.specs import ColumnSpec, F, IO, S, acol
-from tigrbl.specs import ForeignKeySpec
-from tigrbl.orm.tables import Base
 from tigrbl.types import JSON, Mapped, PgUUID, String, TZDateTime, UUID
 
 
-class CronJobResult(Base, GUIDPk, Timestamped):
-    """Execution outcome for a :class:`CronJob`."""
+class TaskRun(TableBase, GUIDPk, Timestamped):
+    """Execution outcome for a :class:`ScheduledTask`."""
 
-    __tablename__ = "cron_job_results"
+    __tablename__ = "task_runs"
 
-    cron_job_id: Mapped[UUID] = acol(
+    scheduled_task_id: Mapped[UUID] = acol(
         spec=ColumnSpec(
             storage=S(
                 type_=PgUUID(as_uuid=True),
-                fk=ForeignKeySpec(target="cron_jobs.id", on_delete="CASCADE"),
+                fk=ForeignKeySpec(target="scheduled_tasks.id", on_delete="CASCADE"),
                 nullable=False,
             ),
             field=F(py_type=UUID),
@@ -32,9 +32,7 @@ class CronJobResult(Base, GUIDPk, Timestamped):
             storage=S(type_=String, nullable=False),
             field=F(
                 py_type=str,
-                constraints={
-                    "enum": ["running", "success", "failed", "skipped"],
-                },
+                constraints={"enum": ["success", "failed", "skipped"]},
             ),
             io=IO(out_verbs=("read", "list")),
         )
@@ -77,12 +75,4 @@ class CronJobResult(Base, GUIDPk, Timestamped):
     )
 
 
-__all__ = ["CronJobResult"]
-
-for _name in list(globals()):
-    if _name not in __all__ and not _name.startswith("__"):
-        del globals()[_name]
-
-
-def __dir__() -> list[str]:
-    return sorted(__all__)
+__all__ = ["TaskRun"]

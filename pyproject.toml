@@ -1,10 +1,10 @@
 [project]
-name = "tigrbl_api_cron"
-version = "0.1.2"
-description = "Cron job storage, execution, and result tracking built on the Tigrbl engine."
+name = "tigrbl-cron"
+version = "0.2.0"
+description = "Delayed and recurring task scheduling built on Tigrbl routers and tables."
 license = "Apache-2.0"
 readme = "README.md"
-repository = "https://github.com/Tigrbl/tigrbl_api_cron"
+repository = "https://github.com/Tigrbl/tigrbl-cron"
 requires-python = ">=3.10,<3.15"
 classifiers = [
     "License :: OSI Approved :: Apache Software License",
@@ -27,14 +27,13 @@ classifiers = [
 ]
 authors = [{ name = "Jacob Stewart", email = "jacob@swarmauri.com" }]
 dependencies = [
-    "croniter>=3.0.3",
-    "tigrbl",
+    "tigrbl>=0.4.5.dev4",
 ]
 keywords = [
     "tigrbl",
     "cron",
     "scheduler",
-    "api",
+    "router",
     "jobs",
     "automation",
     "observability",
@@ -66,7 +65,7 @@ requires = ["poetry-core>=1.0.0"]
 build-backend = "poetry.core.masonry.api"
 
 [tool.poetry]
-packages = [{ include = "tigrbl_api_cron", from = "src" }]
+packages = [{ include = "tigrbl_cron", from = "src" }]
 
 [dependency-groups]
 dev = [

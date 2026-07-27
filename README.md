@@ -1,86 +1,170 @@
 ![Tigrbl Logo](https://raw.githubusercontent.com/swarmauri/swarmauri-sdk/master/assets/tigrbl.brand.theme.svg)
 
-<p align="center">
-    <a href="https://pepy.tech/project/tigrbl_api_cron/">
-        <img src="https://static.pepy.tech/badge/tigrbl_api_cron/month" alt="PyPI - Downloads"/></a>
-    <a href="https://hits.sh/github.com/Tigrbl/tigrbl_api_cron/">
-        <img alt="Hits" src="https://hits.sh/github.com/Tigrbl/tigrbl_api_cron.svg"/></a>
-    <a href="https://pypi.org/project/tigrbl_api_cron/">
-        <img src="https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12%20%7C%203.13%20%7C%203.14-blue" alt="PyPI - Python Version"/></a>
-    <a href="https://pypi.org/project/tigrbl_api_cron/">
-        <img src="https://img.shields.io/pypi/l/tigrbl_api_cron" alt="PyPI - License"/></a>
-    <a href="https://pypi.org/project/tigrbl_api_cron/">
-        <img src="https://img.shields.io/pypi/v/tigrbl_api_cron?label=tigrbl_api_cron&color=green" alt="PyPI - tigrbl_api_cron"/></a>
-</p>
----
+# Tigrbl Cron
 
-# Tigrbl API Cron ⏰
+Delayed and recurring arbitrary task scheduling built from Tigrbl tables, a
+`TigrblRouter`, and an optional deployable `TigrblApp`.
 
-> A lightweight Tigrbl application that stores cron schedules, exposes CRUD APIs, and runs registered jobs while capturing their execution results.
+## Features
 
-## ✨ Features
+- The reusable `router` is the primary integration surface.
+- The optional `app` mounts that router and includes Tigrbl diagnostics and docs.
+- A task can be delayed once with `run_at` or repeated with `cron_expression`.
+- Cron expressions are evaluated in-house using only the Python standard library.
+- Recurrence is unlimited when `valid_to` is omitted.
+- Any task can expire by setting `valid_to`.
+- Any number of schedules can target the same registered handler.
+- Every attempt is persisted as a `TaskRun` with its result or error.
 
-- 🗄️ Persists cron jobs as first-class `CronJob` rows with default CRUD verbs.
-- 🪪 Tracks validity windows, timestamps, and last execution metadata for each schedule.
-- 📜 Records every execution in the `CronJobResult` table for full observability.
-- ⚙️ Provides a simple registry and executor to run due jobs and persist their outputs or failures.
-- 🚀 Ships with a `ASGI` application constructor for rapid deployment.
-
-## 📦 Installation
-
-### Using `uv`
+## Installation
 
 ```bash
-uv add tigrbl_api_cron
+uv add tigrbl-cron
+# or: pip install tigrbl-cron
 ```
 
-### Using `pip`
+Tigrbl Cron targets Tigrbl 0.4.5 and its current public paths.
+
+## Router or app
+
+Use the router inside a larger Tigrbl application:
+
+```python
+from tigrbl import TigrblApp
+from tigrbl_cron import build_router
+
+cron_router = build_router(prefix="/cron")
+app = TigrblApp(routers=[cron_router])
+```
+
+Or use the packaged application directly:
 
 ```bash
-pip install tigrbl_api_cron
+uvicorn tigrbl_cron.app:app
 ```
 
-## 🚀 Quick Start
+The module-level exports are also available as `tigrbl_cron.router` and
+`tigrbl_cron.app`.
+
+## Register arbitrary work
+
+A handler is an ordinary synchronous or asynchronous callable. Its name is a
+lookup key; multiple `ScheduledTask` rows may use the same handler with
+different payloads and schedules.
+
+```python
+from tigrbl_cron import register_task
+
+@register_task("webhook.deliver")
+async def deliver_webhook(*, task, session, scheduled_for, now):
+    event = task.payload["event"]
+    # Perform arbitrary application work here.
+    return {"delivered": event, "at": now.isoformat()}
+```
+
+The handler receives:
+
+- `task`: the persisted `ScheduledTask`, including its JSON `payload`;
+- `session`: the active Tigrbl database session;
+- `scheduled_for`: the schedule occurrence being processed;
+- `now`: the worker sweep time.
+
+## Schedule delayed and repeated tasks
+
+Scheduling uses Tigrbl's generated table operations. The REST routes below are
+created by the cron router.
 
 ```python
 import asyncio
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
-from tigrbl_api_cron import (
-    CronJob,
-    build_app,
-    execute_due_jobs,
-    register_cron_job,
-)
+import httpx
 
-# 1. Build and initialize the API (SQLite in-memory by default)
-app = build_app()
-asyncio.run(app.initialize())
+from tigrbl_cron import app
 
-# 2. Register a callable that will be invoked when its cron job is due
-@register_cron_job("demo.pkg")
-async def demo_job(*, job: CronJob, session, scheduled_for, now):
-    return {"ran_at": now.isoformat()}
+async def schedule() -> None:
+    await app.initialize()
+    now = datetime.now(timezone.utc)
 
-# 3. Create a cron job entry (via ORM, REST, or RPC)
-async def seed_job():
-    async with app.engine.asession() as session:
-        job = CronJob(pkg_uid="demo.pkg", cron_expression="*/5 * * * *")
-        session.add(job)
-        await session.commit()
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(
+        transport=transport,
+        base_url="http://cron",
+    ) as client:
+        # One delayed invocation.
+        await client.post(
+            "/cron/scheduledtask",
+            json={
+                "task_name": "webhook.deliver",
+                "run_at": (now + timedelta(minutes=10)).isoformat(),
+                "valid_from": now.isoformat(),
+                "payload": {"event": "invoice.created"},
+            },
+        )
 
-asyncio.run(seed_job())
+        # Unlimited recurrence: no valid_to and no recurrence count ceiling.
+        await client.post(
+            "/cron/scheduledtask",
+            json={
+                "task_name": "webhook.deliver",
+                "cron_expression": "*/5 * * * *",
+                "valid_from": now.isoformat(),
+                "payload": {"event": "heartbeat"},
+            },
+        )
 
-# 4. Run due jobs and capture their results
-asyncio.run(execute_due_jobs(app, now=datetime.now(timezone.utc)))
+        # Repeated work that expires after one day.
+        await client.post(
+            "/cron/scheduledtask",
+            json={
+                "task_name": "webhook.deliver",
+                "cron_expression": "0 * * * *",
+                "valid_from": now.isoformat(),
+                "valid_to": (now + timedelta(days=1)).isoformat(),
+                "payload": {"event": "hourly.rollup"},
+            },
+        )
+
+asyncio.run(schedule())
 ```
 
-## 🧪 Executing Jobs
+Exactly one of `run_at` and `cron_expression` is required. `valid_to` is
+optional for both schedule types.
 
-- Register handlers with `register_cron_job(pkg_uid)`.
-- Call `execute_due_jobs(app, now=...)` from a scheduler or worker process.
-- Results are written to the `CronJobResult` table and surfaced via the REST API.
+## Run a worker sweep
 
-## 📄 License
+`execute_due_tasks` accepts either the cron router or the app that contains it.
+Call it from the worker loop or process manager of your choice:
 
-This project is licensed under the terms of the [Apache 2.0](LICENSE) license.
+```python
+import asyncio
+
+from tigrbl_cron import execute_due_tasks, router
+
+async def worker() -> None:
+    await router.initialize()
+    while True:
+        await execute_due_tasks(router, limit=100)
+        await asyncio.sleep(1)
+
+asyncio.run(worker())
+```
+
+Each sweep executes at most one occurrence per schedule. When a worker missed
+multiple cron occurrences, the sweep coalesces them to the latest due time and
+the next sweep continues from there. A delayed task runs at most once. Expired
+tasks are left untouched.
+
+## Routes
+
+The default router prefix is `/cron`:
+
+- `/cron/scheduledtask` manages schedules.
+- `/cron/taskrun` exposes execution history.
+
+The optional app also exposes Tigrbl's standard documentation and diagnostics
+surfaces, including `/docs`, `/openapi.json`, and `/system`.
+
+## License
+
+Licensed under the [Apache License 2.0](LICENSE).
