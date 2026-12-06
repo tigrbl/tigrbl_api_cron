@@ -168,3 +168,17 @@ surfaces, including `/docs`, `/openapi.json`, and `/system`.
 ## License
 
 Licensed under the [Apache License 2.0](LICENSE).
+
+
+## Webhooks and callbacks
+
+Pass a TaskWebhook to build_app(task_webhooks=[...]) to accept authenticated
+JSON events as delayed tasks. Set the path, provider, event type, registered
+handler name, and a verifier that checks the original request. Use
+execute_due_tasks(app) from the application's scheduler to process the task.
+
+Pass operation tables to build_router(operation_tables=[...]) to mount them
+alongside the scheduler. Operations can declare outbound delivery with
+Tigrbl's callback_ctx decorator. Invoke the operation through app.rpc_call
+from a registered task handler to apply Tigrbl's callback policy and hooks.
+Keep callback destinations in application configuration.
