@@ -169,22 +169,30 @@ surfaces, including `/docs`, `/openapi.json`, and `/system`.
 
 Licensed under the [Apache License 2.0](LICENSE).
 
-## Inbound webhooks and scheduled callbacks
 
-Pass Tigrbl `WebhookSpec` declarations to `build_app(webhooks=[...])` to mount inbound
-paths on the ASGI app. For an embedded router, supply them to
-`build_router(webhooks=[...])` instead. Use each declaration's `security_deps` for
-provider authentication and let the handler own acknowledgment and deduplication.
+## Webhooks and callbacks
 
-Register a callback with `register_callback_task(name, spec)`, then schedule that name
-with the existing `ScheduledTask` API. Configure the `CallbackSpec` in application code
-with `delivery="worker"` and `durability="attempts_and_results"`. The task queues the
-callback in the same database transaction as the `TaskRun`. The destination is
-defined by the application's callback specification. The scheduled payload is
-available as `ctx["payload"]` for the callback's payload builder.
+Pass a TaskWebhook to build_app(task_webhooks=[...]) to accept authenticated
+JSON events as delayed tasks. Set the path, provider, event type, registered
+handler name, and a verifier that checks the original request. Use
+execute_due_tasks(app) from the application's scheduler to process the task.
 
-Create the native Tigrbl `CallbackAttempt` table in the same database as the
-scheduler through your schema setup. Run `execute_due_tasks(app)` from one
-scheduler worker, and run `run_callback_attempts(session_factory)` from a delivery
-worker configured with the same database. A successful cron run means the delivery
-was queued. Delivery results and retries are recorded in the callback table.
+Pass operation tables to build_router(operation_tables=[...]) to mount them
+alongside the scheduler. Operations can declare outbound delivery with
+Tigrbl's callback_ctx decorator. Invoke the operation through app.rpc_call
+from a registered task handler to apply Tigrbl's callback policy and hooks.
+Keep callback destinations in application configuration.
+
+### Durable scheduled callbacks
+
+Use `register_callback_task(name, spec)` with a code-defined `CallbackSpec` using
+`delivery="worker"` and `durability="attempts_and_results"`. A `TaskWebhook` or the
+scheduler API can enqueue the registered task. Cron stores the callback intent
+in the same database transaction as the `TaskRun`. The callback payload builder
+can read the scheduled task body through `ctx["payload"]`.
+
+Create the native Tigrbl `CallbackAttempt` table in the scheduler database.
+Run `execute_due_tasks(app)` from one scheduler worker and
+`run_callback_attempts(session_factory)` from a delivery worker using the same
+database. A successful cron run records that delivery was queued. The callback
+table tracks retries and delivery results.

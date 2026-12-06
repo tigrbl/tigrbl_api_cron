@@ -1,14 +1,18 @@
-name: Publish to PyPI
-
+name: Publish Python package
 on:
   workflow_dispatch:
+    inputs:
+      publish:
+        description: Upload the tested distributions to PyPI
+        type: boolean
+        required: true
+        default: false
 
 permissions:
   contents: read
 
 jobs:
   build:
-    if: github.repository == 'tigrbl/tigrbl_api_cron' && github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -16,26 +20,30 @@ jobs:
           persist-credentials: false
       - uses: astral-sh/setup-uv@v6
         with:
-          python-version: '3.13'
+          python-version: "3.12"
       - run: uv build --no-sources --out-dir dist .
-      - run: |
-          uv venv --python 3.13
-          uv pip install dist/*.whl pytest pytest-asyncio
-          .venv/bin/python -m pytest -q tests
+      - name: Test installed wheel
+        run: |
+          uv venv .wheel-test
+          uv pip install --python .wheel-test/bin/python dist/*.whl pytest pytest-asyncio
+          .wheel-test/bin/python -m pytest -q tests
       - uses: actions/upload-artifact@v4
         with:
           name: python-distributions
-          path: dist/*
+          path: dist/
           if-no-files-found: error
+
   publish:
+    if: inputs.publish && github.ref == 'refs/heads/master'
     needs: build
     runs-on: ubuntu-latest
-    environment: pypi
     permissions:
       id-token: write
     steps:
       - uses: actions/download-artifact@v4
         with:
           name: python-distributions
-          path: dist
+          path: dist/
       - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/

@@ -14,10 +14,12 @@ from .registry import (
 )
 from .router import build_router, router
 from .tables import ScheduledTask, TaskRun
+from .webhook import TaskWebhook
 
 __all__ = [
     "ScheduledTask",
     "TaskRun",
+    "TaskWebhook",
     "TaskHandler",
     "router",
     "build_router",

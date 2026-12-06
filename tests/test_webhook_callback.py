@@ -5,11 +5,12 @@ import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
-from tigrbl import CallbackSpec, HTTPException, WebhookSpec
+from tigrbl import CallbackSpec, HTTPException
 from tigrbl.factories.engine import sqlitef
 from tigrbl_concrete.callback_attempt import CallbackAttempt
 
 from tigrbl_cron import (
+    TaskWebhook,
     build_app,
     build_router,
     execute_due_tasks,
@@ -22,7 +23,6 @@ from tigrbl_cron import (
 @pytest.mark.asyncio
 async def test_webhook_schedules_native_callback_delivery(tmp_path):
     database = tmp_path / "cron.db"
-    now = dt.datetime.now(dt.timezone.utc)
     engine = create_engine(f"sqlite:///{database.as_posix()}")
     CallbackAttempt.__table__.create(engine)
     sessions = sessionmaker(engine)
@@ -33,19 +33,6 @@ async def test_webhook_schedules_native_callback_delivery(tmp_path):
         if request.headers.get("authorization") != "Bearer test":
             raise HTTPException(status_code=401, detail="Unauthorized")
 
-    async def receive(ctx):
-        response = await ctx["app"].rpc_call(
-            "ScheduledTask",
-            "create",
-            {
-                "task_name": "deliver",
-                "run_at": now.isoformat(),
-                "valid_from": now.isoformat(),
-                "payload": ctx["payload"],
-            },
-        )
-        return {"scheduled": bool(response)}
-
     async def send(endpoint, body, headers, timeout):
         sink.append((endpoint, body))
         return {"status_code": 202}
@@ -54,12 +41,12 @@ async def test_webhook_schedules_native_callback_delivery(tmp_path):
         if fail_intent:
             raise RuntimeError("intent could not be recorded")
 
-    hook = WebhookSpec(
+    hook = TaskWebhook(
         path="/hook",
         provider="fixture",
         event_type="received",
-        handler=receive,
-        security_deps=(authenticate,),
+        task_name="deliver",
+        authenticate=authenticate,
     )
     register_callback_task(
         "deliver",
@@ -77,7 +64,7 @@ async def test_webhook_schedules_native_callback_delivery(tmp_path):
     try:
         app = build_app(
             cron_router=build_router(engine_cfg=sqlitef(str(database), async_=True)),
-            webhooks=(hook,),
+            task_webhooks=(hook,),
         )
         await app.initialize()
         async with httpx.AsyncClient(
@@ -89,12 +76,12 @@ async def test_webhook_schedules_native_callback_delivery(tmp_path):
                 "/hook", json={"value": 42}, headers={"Authorization": "Bearer test"}
             )
             assert accepted.status_code == 202, accepted.text
-            assert accepted.json() == {"scheduled": True}
+            assert accepted.json()["task_id"]
 
         assert await run_callback_attempts(sessions, send=send) == 0
-        runs = await execute_due_tasks(app, now=now)
+        runs = await execute_due_tasks(app, now=dt.datetime.now(dt.timezone.utc))
         assert len(runs) == 1
-        assert await execute_due_tasks(app, now=now) == []
+        assert await execute_due_tasks(app, now=dt.datetime.now(dt.timezone.utc)) == []
         assert runs[0].result_payload == {"queued": True, "event": "received"}
         assert await run_callback_attempts(sessions, send=send) == 1
         assert await run_callback_attempts(sessions, send=send) == 0
@@ -110,7 +97,7 @@ async def test_webhook_schedules_native_callback_delivery(tmp_path):
                 "/hook", json={"value": 43}, headers={"Authorization": "Bearer test"}
             )
             assert accepted.status_code == 202, accepted.text
-        failed_runs = await execute_due_tasks(app, now=now)
+        failed_runs = await execute_due_tasks(app, now=dt.datetime.now(dt.timezone.utc))
         assert len(failed_runs) == 1 and failed_runs[0].status == "failed"
         assert await run_callback_attempts(sessions, send=send) == 0
         assert len(sink) == 1

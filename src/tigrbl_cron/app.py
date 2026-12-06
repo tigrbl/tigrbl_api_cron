@@ -2,27 +2,28 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Sequence
 
-from tigrbl import TigrblApp, TigrblRouter, WebhookSpec
+from tigrbl import TigrblApp, TigrblRouter
 
 from .router import build_router, router
+from .webhook import TaskWebhook
 
 
 def build_app(
     *,
     cron_router: TigrblRouter | None = None,
-    webhooks: Iterable[WebhookSpec] = (),
+    task_webhooks: Sequence[TaskWebhook] = (),
 ) -> TigrblApp:
     """Mount a cron router in a deployable :class:`TigrblApp`."""
 
     cron_app = TigrblApp(
         routers=[cron_router or build_router()],
         title="Tigrbl Cron",
-        version="0.2.0",
+        version="0.3.0.dev0",
     )
-    for webhook in webhooks:
-        cron_app.include_webhook(webhook)
+    for webhook in task_webhooks:
+        webhook.mount(cron_app)
     return cron_app
 
 

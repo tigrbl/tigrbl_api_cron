@@ -1,12 +1,11 @@
 [project]
 name = "tigrbl-cron"
-version = "0.2.0"
-description = "Delayed and recurring task scheduling built on Tigrbl routers and tables."
+version = "0.3.0.dev0"
+description = "Portable Tigrbl scheduling, webhook ingress and operation callbacks."
 license = "Apache-2.0"
 readme = "README.md"
 requires-python = ">=3.10,<3.15"
 classifiers = [
-    "License :: OSI Approved :: Apache Software License",
     "Development Status :: 3 - Alpha",
     "Intended Audience :: Developers",
     "Intended Audience :: System Administrators",
