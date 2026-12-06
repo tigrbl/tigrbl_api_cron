@@ -1,0 +1,47 @@
+name: Publish Python package
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Upload the tested distributions to PyPI
+        type: boolean
+        required: true
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+      - run: uv build --out-dir dist .
+      - name: Test installed wheel
+        run: |
+          uv venv .wheel-test
+          uv pip install --python .wheel-test/bin/python dist/*.whl
+          .wheel-test/bin/python -c 'import tigrbl_cron'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: python-distributions
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    if: inputs.publish && github.ref == 'refs/heads/master'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: python-distributions
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/
