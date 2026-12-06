@@ -26,6 +26,7 @@ classifiers = [
 authors = [{ name = "Jacob Stewart", email = "jacob@swarmauri.com" }]
 dependencies = [
     "tigrbl>=0.4.6,<0.5",
+    "tigrbl-concrete>=0.4.6,<0.5",
 ]
 keywords = [
     "tigrbl",

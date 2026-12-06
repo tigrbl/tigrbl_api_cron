@@ -182,3 +182,17 @@ alongside the scheduler. Operations can declare outbound delivery with
 Tigrbl's callback_ctx decorator. Invoke the operation through app.rpc_call
 from a registered task handler to apply Tigrbl's callback policy and hooks.
 Keep callback destinations in application configuration.
+
+### Durable scheduled callbacks
+
+Use `register_callback_task(name, spec)` with a code-defined `CallbackSpec` using
+`delivery="worker"` and `durability="attempts_and_results"`. A `TaskWebhook` or the
+scheduler API can enqueue the registered task. Cron stores the callback intent
+in the same database transaction as the `TaskRun`. The callback payload builder
+can read the scheduled task body through `ctx["payload"]`.
+
+Create the native Tigrbl `CallbackAttempt` table in the scheduler database.
+Run `execute_due_tasks(app)` from one scheduler worker and
+`run_callback_attempts(session_factory)` from a delivery worker using the same
+database. A successful cron run records that delivery was queued. The callback
+table tracks retries and delivery results.
