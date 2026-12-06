@@ -10,6 +10,8 @@ from tigrbl.factories.engine import sqlitef
 from tigrbl_concrete.callback_attempt import CallbackAttempt
 
 from tigrbl_cron import (
+    ScheduledTask,
+    TaskRun,
     TaskWebhook,
     build_app,
     build_router,
@@ -24,6 +26,8 @@ from tigrbl_cron import (
 async def test_webhook_schedules_native_callback_delivery(tmp_path):
     database = tmp_path / "cron.db"
     engine = create_engine(f"sqlite:///{database.as_posix()}")
+    ScheduledTask.__table__.create(engine)
+    TaskRun.__table__.create(engine)
     CallbackAttempt.__table__.create(engine)
     sessions = sessionmaker(engine)
     sink = []
